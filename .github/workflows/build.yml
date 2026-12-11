@@ -1,0 +1,460 @@
+# Builds Overdesk's release packages from a release tag of its (private) source
+# repository. Input: a tag vX.Y.Z. Output: one workflow artifact,
+# overdesk-<tag>, holding the signed packages, their signatures, latest.json
+# (the public download URLs of getoverdesk/overdesk) and SHA256SUMS. Nothing is
+# published from here.
+#
+#   checks  the tag is vX.Y.Z, annotated, on master, and matches the app's
+#           version; the sign-in client id, the signing key and the public key are set
+#   tests   the test suite on Linux, the core UI scenarios included
+#   build   Linux, Windows and macOS packages, signed for the updater
+#   output  every signature checked against the app's public key, latest.json,
+#           SHA256SUMS, the artifact
+#
+# This repository is public, so are its logs and artifacts. The source is
+# fetched for each job with a read-only deploy key, into src/, never uploaded
+# and deleted at the end of the job. Every build and test command writes to a
+# private log file on the runner (.github/scripts/quiet.sh): the logs show only
+# counts and pass/fail lines, never a source line, a diff, a stack trace or a
+# compiler message. No cache of any kind. Secrets come from the `release`
+# environment, to the jobs that need them only.
+name: Build
+run-name: Build ${{ inputs.tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag of the source repository (vX.Y.Z)
+        required: true
+        type: string
+
+# Each job asks for what it needs.
+permissions: {}
+
+concurrency:
+  group: build-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag }}
+  # Where the packages will be published (latest.json's URLs, and the repository the app updates from).
+  PUBLIC_REPO: getoverdesk/overdesk
+  # Quiet tools; their output goes to private log files anyway.
+  CARGO_TERM_QUIET: 'true'
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -Awarnings
+  NO_COLOR: '1'
+  npm_config_loglevel: error
+  npm_config_fund: 'false'
+  npm_config_audit: 'false'
+  npm_config_update_notifier: 'false'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  checks:
+    name: Checks
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - name: The tag is vX.Y.Z
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::The tag must be vX.Y.Z"; exit 1; }
+
+      - name: Pipeline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ci
+          persist-credentials: false
+
+      # The tag must be annotated and on master.
+      - name: Source
+        id: source
+        uses: ./ci/.github/actions/source
+        with:
+          tag: ${{ inputs.tag }}
+          deploy-key: ${{ secrets.OVERDESK_APP_DEPLOY_KEY }}
+          check-master: 'true'
+
+      - name: The tag matches the version in package.json, Cargo.toml and tauri.conf.json
+        id: version
+        working-directory: src
+        run: bash scripts/check-version.sh "$TAG" >> "$GITHUB_OUTPUT"
+
+      # Without it, the builds have no GitHub sign-in.
+      - name: The sign-in client id is set
+        env:
+          CLIENT_ID: ${{ vars.OVERDESK_GITHUB_CLIENT_ID || secrets.OVERDESK_GITHUB_CLIENT_ID }}
+        run: |
+          [ -n "$CLIENT_ID" ] || { echo "::error::Set the variable (or secret) OVERDESK_GITHUB_CLIENT_ID of the release environment"; exit 1; }
+
+      - name: The update signing key is set
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          [ -n "$KEY" ] || { echo "::error::Set the secret TAURI_SIGNING_PRIVATE_KEY of the release environment"; exit 1; }
+
+      - name: The update public key is in tauri.conf.json
+        working-directory: src
+        run: |
+          if grep -q PLACEHOLDER_PUBKEY src-tauri/tauri.conf.json; then
+            echo "::error::src-tauri/tauri.conf.json has no update public key"
+            exit 1
+          fi
+
+      - name: Clean up
+        if: always()
+        run: rm -rf src "$RUNNER_TEMP/source-fetch.log" "$RUNNER_TEMP/source-ssh"
+
+  tests:
+    name: Tests
+    needs: checks
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+    timeout-minutes: 90
+    env:
+      # The harness's Playwright and its Chromium (tests/ui/drive.cjs reads these).
+      PLAYWRIGHT_VERSION: 1.65.1
+    steps:
+      - name: Pipeline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ci
+          persist-credentials: false
+      - name: Quiet runner
+        run: echo "QUIET=$PWD/ci/.github/scripts/quiet.sh" >> "$GITHUB_ENV"
+
+      - name: Source
+        uses: ./ci/.github/actions/source
+        with:
+          tag: ${{ inputs.tag }}
+          deploy-key: ${{ secrets.OVERDESK_APP_DEPLOY_KEY }}
+          commit: ${{ needs.checks.outputs.commit }}
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+
+      - name: System libraries (WebKitGTK, GTK, D-Bus for the keyring)
+        run: |
+          bash "$QUIET" "system libraries" -- bash -c 'sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libdbus-1-dev patchelf'
+
+      # Tectonic and biber, checksummed by the script.
+      - name: Sidecars
+        working-directory: src
+        run: bash "$QUIET" sidecars -- bash scripts/fetch-sidecars.sh x86_64-unknown-linux-gnu
+
+      - name: npm ci
+        working-directory: src
+        run: bash "$QUIET" "npm ci" -- npm ci
+
+      - name: cargo test
+        working-directory: src/src-tauri
+        run: bash "$QUIET" "cargo test" --summary cargo -- cargo test --locked
+
+      # The editor's compile with the shipped Tectonic and biber.
+      - name: Compile contract
+        working-directory: src/src-tauri
+        run: |
+          mkdir -p "$RUNNER_TEMP/biber"
+          cp binaries/tectonic-biber-x86_64-unknown-linux-gnu "$RUNNER_TEMP/biber/tectonic-biber"
+          OVERDESK_TECTONIC="$PWD/binaries/tectonic-x86_64-unknown-linux-gnu" OVERDESK_BIBER_DIR="$RUNNER_TEMP/biber" \
+            bash "$QUIET" "compile contract" --summary cargo -- cargo test --locked --test compile_contract -- --include-ignored
+
+      # Warnings are errors here: no -Awarnings for this one.
+      - name: cargo clippy
+        working-directory: src/src-tauri
+        env:
+          RUSTFLAGS: ''
+        run: bash "$QUIET" "cargo clippy" -- cargo clippy --locked --all-targets -- -D warnings
+
+      - name: vitest
+        working-directory: src
+        run: bash "$QUIET" vitest --summary vitest -- npm test --silent
+
+      - name: npm run check
+        working-directory: src
+        run: bash "$QUIET" "npm run check" --summary svelte -- npm run check --silent
+
+      - name: Playwright's Chromium
+        run: |
+          mkdir -p "$RUNNER_TEMP/pw"
+          bash "$QUIET" "playwright" -- bash -c 'npm install --prefix "$RUNNER_TEMP/pw" --no-save --no-package-lock "playwright@$PLAYWRIGHT_VERSION" \
+            && "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium'
+          echo "PLAYWRIGHT=$RUNNER_TEMP/pw/node_modules/playwright" >> "$GITHUB_ENV"
+          echo "CHROMIUM=$(node -e "console.log(require(process.argv[1]).chromium.executablePath())" "$RUNNER_TEMP/pw/node_modules/playwright")" >> "$GITHUB_ENV"
+
+      # The core scenarios, as the source's CI runs them for a release; each one says passed or FAILED.
+      - name: UI harness
+        working-directory: src
+        run: |
+          bash "$QUIET" "ui prepare" -- bash tests/ui/prepare.sh
+          bash "$QUIET" "ui build" -- npx vite build --outDir tests/ui/.out/dist
+          failed=0
+          for scenario in welcome dashboard newProject editor pdf synctex github invite settings pasteTable; do
+            bash "$QUIET" "ui:check $scenario" -- node tests/ui/drive.cjs "$scenario" || failed=$((failed + 1))
+          done
+          [ "$failed" -eq 0 ] || { echo "::error::$failed UI scenario(s) failed"; exit 1; }
+
+      - name: Clean up
+        if: always()
+        run: rm -rf src "$RUNNER_TEMP/quiet-logs" "$RUNNER_TEMP/source-fetch.log" "$RUNNER_TEMP/source-ssh" "$RUNNER_TEMP/biber"
+
+  # Holds the signing key, only in its Build step's environment. Read-only token,
+  # every action pinned to a commit.
+  build:
+    name: Build (${{ matrix.name }})
+    needs: [checks, tests]
+    environment: release
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # 22.04: the oldest glibc and WebKitGTK the packages then run on.
+          - name: Linux
+            os: ubuntu-22.04
+            triple: x86_64-unknown-linux-gnu
+            args: --bundles deb,rpm,appimage
+            rust_targets: ''
+          - name: Windows
+            os: windows-latest
+            triple: x86_64-pc-windows-msvc
+            args: --bundles msi,nsis
+            rust_targets: ''
+          # One universal build for Apple silicon and Intel Macs.
+          - name: macOS
+            os: macos-15-intel  # as the source's release workflow (arm64 runners had no capacity on 2026-12-09); GitHub retires Intel macOS runners in fall 2027.
+            triple: universal-apple-darwin
+            args: --target universal-apple-darwin --bundles app,dmg
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      VERSION: ${{ needs.checks.outputs.version }}
+      TRIPLE: ${{ matrix.triple }}
+    steps:
+      - name: Pipeline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ci
+          persist-credentials: false
+      - name: Quiet runner
+        run: echo "QUIET=$PWD/ci/.github/scripts/quiet.sh" >> "$GITHUB_ENV"
+
+      - name: Source
+        uses: ./ci/.github/actions/source
+        with:
+          tag: ${{ inputs.tag }}
+          deploy-key: ${{ secrets.OVERDESK_APP_DEPLOY_KEY }}
+          commit: ${{ needs.checks.outputs.commit }}
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - name: System libraries
+        if: runner.os == 'Linux'
+        run: |
+          bash "$QUIET" "system libraries" -- bash -c 'sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libdbus-1-dev patchelf'
+
+      - name: Sidecars
+        working-directory: src
+        run: bash "$QUIET" sidecars -- bash scripts/fetch-sidecars.sh "$TRIPLE"
+
+      - name: npm ci
+        working-directory: src
+        run: bash "$QUIET" "npm ci" -- npm ci
+
+      # The only step that sees the signing key.
+      - name: Build
+        working-directory: src
+        env:
+          # Compiled in (option_env!): the sign-in, and the repository the updates come from.
+          OVERDESK_GITHUB_CLIENT_ID: ${{ vars.OVERDESK_GITHUB_CLIENT_ID || secrets.OVERDESK_GITHUB_CLIENT_ID }}
+          OVERDESK_UPDATE_REPO: ${{ env.PUBLIC_REPO }}
+          # The bundler signs every package with it (the .sig files the updater checks).
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          BUILD_ARGS: ${{ matrix.args }}
+        run: |
+          [ -n "$OVERDESK_GITHUB_CLIENT_ID" ] || { echo "::error::OVERDESK_GITHUB_CLIENT_ID is empty"; exit 1; }
+          read -r -a args <<< "$BUILD_ARGS"
+          bash "$QUIET" "tauri build" -- npm run tauri -- build --ci "${args[@]}"
+
+      - name: Collect the packages and their signatures
+        working-directory: src
+        run: |
+          shopt -s nullglob
+          out="$RUNNER_TEMP/dist"
+          rm -rf "$out"
+          mkdir -p "$out"
+          for dir in src-tauri/target/release/bundle src-tauri/target/*/release/bundle; do
+            [ -d "$dir" ] || continue
+            for f in "$dir"/appimage/*.AppImage "$dir"/appimage/*.AppImage.sig \
+                     "$dir"/deb/*.deb "$dir"/deb/*.deb.sig "$dir"/rpm/*.rpm "$dir"/rpm/*.rpm.sig \
+                     "$dir"/msi/*.msi "$dir"/msi/*.msi.sig "$dir"/nsis/*-setup.exe "$dir"/nsis/*-setup.exe.sig \
+                     "$dir"/dmg/*.dmg; do
+              cp "$f" "$out/"
+            done
+            # The update package of the .app has no version in its name: one is given.
+            for f in "$dir"/macos/*.app.tar.gz "$dir"/macos/*.app.tar.gz.sig; do
+              base="$(basename "$f")"
+              cp "$f" "$out/Overdesk_${VERSION}_universal.${base#*.}"
+            done
+          done
+          files=("$out"/*)
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::no package built"; exit 1; }
+          for f in "${files[@]}"; do
+            printf '%12s  %s\n' "$(wc -c < "$f" | tr -d ' ')" "$(basename "$f")"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-${{ matrix.triple }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+      - name: Clean up
+        if: always()
+        run: rm -rf src "$RUNNER_TEMP/quiet-logs" "$RUNNER_TEMP/source-fetch.log" "$RUNNER_TEMP/source-ssh" "$RUNNER_TEMP/dist" || true
+
+  # No signing key here: checks what the builds made, and makes the output.
+  output:
+    name: Output
+    needs: [checks, build]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.checks.outputs.version }}
+      COMMIT: ${{ needs.checks.outputs.commit }}
+    steps:
+      - name: Pipeline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ci
+          persist-credentials: false
+
+      # For the app's public key and its own signature check and manifest builder.
+      - name: Source
+        uses: ./ci/.github/actions/source
+        with:
+          tag: ${{ inputs.tag }}
+          deploy-key: ${{ secrets.OVERDESK_APP_DEPLOY_KEY }}
+          commit: ${{ needs.checks.outputs.commit }}
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
+
+      - name: Only plain file names
+        run: |
+          for f in dist/* dist/.[!.]*; do
+            [ -e "$f" ] || continue
+            name="$(basename "$f")"
+            [ -f "$f" ] && [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "::error::unexpected entry in the packages: $name"; exit 1; }
+          done
+
+      # A package signed with another key than the one the app carries, or for
+      # another version, would never install: the output stops here.
+      - name: Check the signatures against the app's public key
+        run: |
+          shopt -s nullglob
+          packages=()
+          for sig in dist/*.sig; do packages+=("${sig%.sig}"); done
+          [ "${#packages[@]}" -ge 6 ] || { echo "::error::only ${#packages[@]} signed packages"; exit 1; }
+          node src/scripts/verify-signatures.ts "$VERSION" "${packages[@]}"
+
+      # The notes are the tag's message, as the source's release workflow takes them.
+      - name: latest.json
+        run: |
+          notes="$RUNNER_TEMP/notes.md"
+          git -C src tag -l --format='%(contents)' "$TAG" | sed '/^-----BEGIN PGP SIGNATURE-----/,$d' > "$notes"
+          [ -s "$notes" ] || echo "Overdesk $VERSION" > "$notes"
+          base="https://github.com/$PUBLIC_REPO/releases/download/$TAG"
+          node ci/.github/scripts/latest-json.mjs src dist "$VERSION" "$base" "$notes" dist/latest.json
+          # Every URL is a file of this output, under the public download form.
+          jq -r '.platforms[].url' dist/latest.json | sort -u | while read -r url; do
+            name="${url#"$base/"}"
+            [ "$name" != "$url" ] && [ -f "dist/$name" ] || { echo "::error::latest.json names $url"; exit 1; }
+          done
+          [ "$(jq -r .version dist/latest.json)" = "$VERSION" ] || { echo "::error::latest.json has another version"; exit 1; }
+
+      # What was built, from which commit, by which run (scripts/publish-from-build.sh checks it).
+      - name: build-info.json
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          PIPELINE_SHA: ${{ github.sha }}
+        run: |
+          jq -n --arg tag "$TAG" --arg version "$VERSION" --arg commit "$COMMIT" \
+            --arg repository "$GITHUB_REPOSITORY" --arg run_id "$RUN_ID" --arg run_attempt "$RUN_ATTEMPT" \
+            --arg pipeline_sha "$PIPELINE_SHA" --arg public_repo "$PUBLIC_REPO" \
+            '{tag: $tag, version: $version, commit: $commit, public_repo: $public_repo,
+              pipeline: {repository: $repository, sha: $pipeline_sha, run_id: $run_id, run_attempt: $run_attempt}}' \
+            > dist/build-info.json
+
+      - name: SHA256SUMS
+        run: |
+          (cd dist && sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS")
+          mv "$RUNNER_TEMP/SHA256SUMS" dist/SHA256SUMS
+          {
+            echo "### overdesk-$TAG"
+            echo
+            echo "Source commit \`$COMMIT\`. Packages for https://github.com/$PUBLIC_REPO/releases/tag/$TAG"
+            echo
+            echo '| File | Bytes | SHA-256 |'
+            echo '| --- | ---: | --- |'
+            while read -r sum name; do
+              echo "| $name | $(stat -c %s "dist/$name") | \`$sum\` |"
+            done < dist/SHA256SUMS
+          } >> "$GITHUB_STEP_SUMMARY"
+          while read -r sum name; do
+            printf '%12s  %s  %s\n' "$(stat -c %s "dist/$name")" "$sum" "$name"
+          done < dist/SHA256SUMS
+
+      - name: Output artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: overdesk-${{ inputs.tag }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+          overwrite: true
+
+      - name: Clean up
+        if: always()
+        run: rm -rf src dist "$RUNNER_TEMP/source-fetch.log" "$RUNNER_TEMP/source-ssh" "$RUNNER_TEMP/notes.md"

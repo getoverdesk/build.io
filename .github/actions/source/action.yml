@@ -1,0 +1,34 @@
+name: Source
+description: >-
+  Fetches the application's source at a release tag into src/, with a read-only
+  deploy key, printing nothing but the tag and its commit.
+inputs:
+  tag:
+    description: The release tag, vX.Y.Z
+    required: true
+  deploy-key:
+    description: The private half of the source repository's read-only deploy key
+    required: true
+  commit:
+    description: The commit the tag must point at (empty on the first fetch)
+    required: false
+    default: ''
+  check-master:
+    description: Also fetch master and refuse a tag that is not on it
+    required: false
+    default: 'false'
+outputs:
+  commit:
+    description: The commit the tag points at
+    value: ${{ steps.fetch.outputs.commit }}
+runs:
+  using: composite
+  steps:
+    - id: fetch
+      shell: bash
+      env:
+        TAG: ${{ inputs.tag }}
+        DEPLOY_KEY: ${{ inputs.deploy-key }}
+        EXPECTED_COMMIT: ${{ inputs.commit }}
+        CHECK_MASTER: ${{ inputs.check-master }}
+      run: bash "$GITHUB_ACTION_PATH/fetch.sh"
