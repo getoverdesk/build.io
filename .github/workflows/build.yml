@@ -249,7 +249,7 @@ jobs:
     permissions:
       contents: read
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           # 22.04: the oldest glibc and WebKitGTK the packages then run on.

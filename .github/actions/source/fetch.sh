@@ -30,7 +30,8 @@ if command -v cygpath >/dev/null 2>&1; then tmp="$(cygpath -u "$tmp")"; ws="$(cy
 ssh_dir="$tmp/source-ssh"
 log="$tmp/source-fetch.log"
 rm -rf "$ssh_dir"
-mkdir -m 700 "$ssh_dir"
+# Windows (Git Bash on NTFS) cannot set Unix modes; the runner is single-use there.
+if [ "${RUNNER_OS:-}" = Windows ]; then mkdir "$ssh_dir"; else mkdir -m 700 "$ssh_dir"; fi
 trap 'rm -rf "$ssh_dir"' EXIT
 (umask 077 && printf '%s\n' "$DEPLOY_KEY" | tr -d '\r' > "$ssh_dir/key")
 # GitHub's published host keys (https://api.github.com/meta, ssh_keys): no trust on first use.
