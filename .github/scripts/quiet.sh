@@ -66,7 +66,15 @@ done
 
 if [ "$phases" -eq 1 ]; then
   clean="$(sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g; s/\r$//' "$log")"
+  grep -qiE 'Running beforeBuildCommand' <<<"$clean" && echo "phase: frontend started"
   grep -qE 'built in [0-9.]+ ?m?s' <<<"$clean" && echo "phase: frontend built"
+  grep -qiE 'resource path .* (does ?n.t exist|not found)' <<<"$clean" && echo "error class: missing resource"
+  grep -qiE '(externalBin|sidecar|binaries/).*(does ?n.t exist|not found|no such file)' <<<"$clean" && echo "error class: missing sidecar"
+  grep -qiE 'cargo metadata' <<<"$clean" && echo "error class: cargo metadata"
+  grep -qiE 'rustup target add|target .* (is )?not installed' <<<"$clean" && echo "error class: rust target missing"
+  grep -qiE 'npm (ERR|error)|command not found|is not recognized' <<<"$clean" && echo "error class: command or npm"
+  grep -qiE 'failed to (parse|read|deserialize).*(config|json|toml)|unknown field|invalid type' <<<"$clean" && echo "error class: configuration"
+  grep -qiE 'icon' <<<"$clean" && echo "error class: mentions icons"
   grep -qE '^ *Compiling overdesk ' <<<"$clean" && echo "phase: rust compiling"
   grep -qE '^ *Finished .*(release|profile)' <<<"$clean" && echo "phase: rust built"
   grep -qE '^ *Bundling ' <<<"$clean" && echo "phase: bundling"
