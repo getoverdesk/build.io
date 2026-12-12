@@ -331,7 +331,7 @@ jobs:
         run: |
           [ -n "$OVERDESK_GITHUB_CLIENT_ID" ] || { echo "::error::OVERDESK_GITHUB_CLIENT_ID is empty"; exit 1; }
           read -r -a args <<< "$BUILD_ARGS"
-          bash "$QUIET" "tauri build" -- npm run tauri -- build --ci --config "$NO_UPDATER_ARTIFACTS" "${args[@]}"
+          bash "$QUIET" "tauri build" --summary tauri -- npm run tauri -- build --ci --config "$NO_UPDATER_ARTIFACTS" "${args[@]}"
 
       # The macOS update package, as tauri build makes it: the .app in a .tar.gz, its folder at
       # the top (the updater drops that first component), no macOS metadata, owners and gzip

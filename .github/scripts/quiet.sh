@@ -16,17 +16,22 @@
 # KIND: cargo   `test result: ok. 12 passed; 0 failed; ...`
 #       vitest  `Test Files  3 passed (3)`, `Tests  120 passed (120)`
 #       svelte  `svelte-check found 0 errors and 0 warnings`
+#       tauri   no log line at all: fixed phase markers only (`phase: frontend built`,
+#               `phase: rust compiling`, `phase: rust built`, `phase: bundling`), so a
+#               failure says where it stopped without showing anything of the source.
 set -uo pipefail
 
 label="${1:?usage: quiet.sh LABEL [--summary KIND]... -- COMMAND [ARG]...}"
 shift
 patterns=()
+phases=0
 while [ $# -gt 0 ] && [ "$1" != -- ]; do
   case "$1" in
     --summary)
       case "${2:-}" in
         cargo) patterns+=('test result: (ok|FAILED)\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored; [0-9]+ measured; [0-9]+ filtered out; finished in [0-9.]+s') ;;
         vitest) patterns+=(' *(Test Files|Tests) +([0-9]+ (passed|failed|skipped|todo)( \| )?)+ \([0-9]+\)') ;;
+        tauri) phases=1 ;;
         svelte) patterns+=('svelte-check found [0-9]+ errors? and [0-9]+ warnings?( in [0-9]+ files?)?') ;;
         *) echo "quiet.sh: unknown summary kind ${2:-}" >&2; exit 2 ;;
       esac
@@ -58,6 +63,14 @@ for pattern in ${patterns[@]+"${patterns[@]}"}; do
   # Colours stripped first; a line is shown only when the pattern matches all of it.
   sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g; s/\r$//' "$log" | grep -E -x -- "$pattern" | sed -E 's/^ +//' || true
 done
+
+if [ "$phases" -eq 1 ]; then
+  clean="$(sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g; s/\r$//' "$log")"
+  grep -qE 'built in [0-9.]+ ?m?s' <<<"$clean" && echo "phase: frontend built"
+  grep -qE '^ *Compiling overdesk ' <<<"$clean" && echo "phase: rust compiling"
+  grep -qE '^ *Finished .*(release|profile)' <<<"$clean" && echo "phase: rust built"
+  grep -qE '^ *Bundling ' <<<"$clean" && echo "phase: bundling"
+fi
 
 if [ "$status" -eq 0 ]; then
   echo "$label: passed (${secs}s)"
