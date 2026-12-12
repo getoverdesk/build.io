@@ -1,0 +1,8 @@
+{
+  "name": "overdesk-signer",
+  "private": true,
+  "description": "The updater signer, pinned: the Tauri CLI only, installed without install scripts (build.yml, sign job).",
+  "dependencies": {
+    "@tauri-apps/cli": "2.12.6"
+  }
+}

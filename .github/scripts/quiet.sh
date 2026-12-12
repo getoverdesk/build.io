@@ -5,7 +5,9 @@
 #   quiet.sh LABEL [--summary KIND]... -- COMMAND [ARG]...
 #
 # Everything COMMAND writes goes to $RUNNER_TEMP/quiet-logs/<label>.log, which is
-# never printed or uploaded (the runner is thrown away after the job). Printed:
+# never printed or uploaded (the runner is thrown away after the job), and so do
+# the runner's command files (GITHUB_STEP_SUMMARY, GITHUB_OUTPUT, GITHUB_ENV,
+# GITHUB_PATH, GITHUB_STATE) as COMMAND sees them. Printed:
 # only the lines of the log that match, as a whole, one of the fixed summary
 # formats asked for (KIND below; nothing else of the log is ever shown), then
 # `LABEL: passed (Ns)` or `LABEL: FAILED (exit N, Ns)`. The exit status is
@@ -43,8 +45,12 @@ dir="$tmp/quiet-logs"
 mkdir -p "$dir"
 log="$dir/$(printf '%s' "$label" | tr -c 'A-Za-z0-9._-' '_').log"
 
+# The runner's command files are public too (the job summary above all): COMMAND
+# gets private files instead, never read back.
+sink="$RUNNER_TEMP/quiet-logs/runner-files"
 start=$SECONDS
-"$@" > "$log" 2>&1 < /dev/null
+GITHUB_STEP_SUMMARY="$sink" GITHUB_OUTPUT="$sink" GITHUB_ENV="$sink" GITHUB_PATH="$sink" GITHUB_STATE="$sink" \
+  "$@" > "$log" 2>&1 < /dev/null
 status=$?
 secs=$((SECONDS - start))
 
